@@ -155,6 +155,7 @@ const inTests = references(TEST_DIRS);
 const inCode = references(CODE_DIRS);
 const isAcceptance = (id) => /-A\d+$/.test(id);
 const files = (set) => [...set].join(', ');
+const cycles = new Set();
 
 for (const [id, { file, status, replacedBy }] of defined) {
   const tests = inTests.get(id);
@@ -162,15 +163,28 @@ for (const [id, { file, status, replacedBy }] of defined) {
     if (tests) errors.push(`${id}: отменён или заменён, но на него ссылаются тесты (${files(tests)})`);
     const target = replacedBy ? defined.get(replacedBy) : null;
     if (replacedBy && !target) errors.push(`${id}: заменён на ${replacedBy}, которого нет`);
-    if (target?.status === 'retired') errors.push(`${id}: заменён на ${replacedBy}, который сам отменён`);
     if (target?.docPlanned) errors.push(`${id}: заменён на ${replacedBy}, но тот документ ещё в состоянии (план)`);
+    // Преемник сам может быть заменён или отменён позже: A1 → A2 → A3. Старая ссылка при этом
+    // не переписывается. Ошибка только одна — цепочка, которая замкнулась.
+    const path = [id];
+    for (let next = replacedBy; next && defined.has(next); next = defined.get(next).replacedBy) {
+      if (path.includes(next)) {
+        const loop = path.slice(path.indexOf(next));
+        const start = loop.indexOf([...loop].sort()[0]);
+        const ordered = [...loop.slice(start), ...loop.slice(0, start)];
+        cycles.add(`цикл замен: ${[...ordered, ordered[0]].join(' → ')}`);
+        break;
+      }
+      path.push(next);
+    }
     continue;
   }
   if (!isAcceptance(id)) continue;
-  if (status === 'active' && !tests) errors.push(`${id}: нет теста (${file})`);
-  if (status === 'manual' && tests) errors.push(`${id}: помечен ${MANUAL}, но тест есть (${files(tests)})`);
-  if (status === 'debt' && tests) errors.push(`${id}: помечен ${DEBT}, но тест есть (${files(tests)}) — снимите пометку`);
+  if (status === 'active' && !tests) errors.push(`${id}: нет ссылки в тестах (${file})`);
+  if (status === 'manual' && tests) errors.push(`${id}: помечен ${MANUAL}, но на него ссылаются тесты (${files(tests)})`);
+  if (status === 'debt' && tests) errors.push(`${id}: помечен ${DEBT}, но на него ссылаются тесты (${files(tests)}) — снимите пометку`);
 }
+errors.push(...cycles);
 for (const [id, set] of [...inTests, ...inCode]) {
   if (!defined.has(id)) errors.push(`${id}: упомянут в ${files(set)}, но не определён в спецификациях`);
 }
@@ -178,27 +192,32 @@ for (const [id, set] of [...inTests, ...inCode]) {
 const acceptance = [...defined].filter(([id]) => isAcceptance(id));
 const count = (status) => acceptance.filter(([, entry]) => entry.status === status).length;
 
-// Подсказка: запланированный документ, у которого все критерии уже покрыты.
+// Скрипт видит только упоминание кода в файлах тестов. Запускался ли тест и прошёл ли он, ему неизвестно.
+const referenced = acceptance.filter(([id, entry]) => entry.status === 'active' && inTests.has(id)).length;
+const unreferenced = count('active') - referenced;
+
+// Подсказка: запланированный документ, на все критерии которого уже есть ссылки.
 for (const [code, { file, planned }] of docs) {
   if (!planned) continue;
   const pending = acceptance.filter(([, entry]) => entry.file === file && entry.status === 'planned');
   if (pending.length && pending.every(([id]) => inTests.has(id))) {
-    notes.push(`${code}: все критерии покрыты тестами — можно снять (план) в ${file}`);
+    notes.push(`${code}: на все критерии есть ссылки в тестах. Если тесты проходят, можно снять (план) в ${file}`);
   }
 }
 
 const heading = (code, { file, planned }) => `${code} — ${file}${planned ? ' (план)' : ''}`;
 
 if (LIST) {
-  const label = { active: 'тест', planned: 'план', manual: 'ручная', debt: 'НЕТ ТЕСТА', retired: 'отменён' };
+  const label = { planned: 'план', manual: 'ручная', debt: DEBT, retired: 'отменён' };
   for (const [code, doc] of [...docs].sort()) {
     console.log(`\n${heading(code, doc)}`);
     for (const [id, entry] of defined) {
       if (entry.file !== doc.file) continue;
       const tests = inTests.get(id);
       const where = tests ? files(tests) : entry.replacedBy ? `→ ${entry.replacedBy}` : '';
-      const state = isAcceptance(id) || entry.status === 'retired' ? label[entry.status] : '';
-      console.log(`  ${id.padEnd(10)} ${state.padEnd(10)} ${where}`);
+      const shown = isAcceptance(id) || entry.status === 'retired';
+      const state = !shown ? '' : entry.status === 'active' ? (tests ? 'есть ссылка' : 'НЕТ ССЫЛКИ') : label[entry.status];
+      console.log(`  ${id.padEnd(10)} ${state.padEnd(12)} ${where}`);
     }
   }
   console.log('');
@@ -223,8 +242,8 @@ if (!docs.size) {
 }
 console.log(
   `Документов с кодами: ${docs.size}. Критериев приёмки: ${acceptance.length} — ` +
-    `с тестом ${count('active')}, в плане ${count('planned')}, ручных ${count('manual')}, ` +
-    `без теста ${count('debt')}, отменённых ${count('retired')}.`,
+    `со ссылкой в тестах ${referenced}, без ссылки ${unreferenced}, в плане ${count('planned')}, ` +
+    `ручных ${count('manual')}, ${DEBT} ${count('debt')}, отменённых ${count('retired')}.`,
 );
 for (const note of notes) console.log(`  • ${note}`);
 if (errors.length) {

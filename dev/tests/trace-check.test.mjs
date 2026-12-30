@@ -275,3 +275,69 @@ test('--list показывает файл теста и преемника за
   assert.match(out, /GS-A1.*→ GS-A2/);
   assert.match(out, /GS-A2.*a\.test\.js/);
 });
+
+// --- Сводка: ссылки, а не результаты тестов ---
+
+test('сводка считает ссылки на критерии и сходится с их общим числом', () => {
+  const root = project({
+    'spec/a.md': doc('GS', '- **GS-A1.** Первый.\n- **GS-A2.** Второй.\n- **GS-A3.** Третий. [ручная]\n- **GS-A4.** Четвёртый. [нет теста]'),
+    'tests/a.test.js': mentions('GS-A1'),
+  });
+  const { status, out } = run(root);
+  assert.equal(status, 1);
+  assert.match(out, /Критериев приёмки: 4 — со ссылкой в тестах 1, без ссылки 1, в плане 0, ручных 1, \[нет теста\] 1, отменённых 0\./);
+});
+
+test('--list отличает критерий со ссылкой от критерия без неё', () => {
+  const root = project({
+    'spec/a.md': doc('GS', '- **GS-A1.** Первый.\n- **GS-A2.** Второй.'),
+    'tests/a.test.js': mentions('GS-A1'),
+  });
+  const { out } = run(root, '--list');
+  assert.match(out, /GS-A1\s+есть ссылка/);
+  assert.match(out, /GS-A2\s+НЕТ ССЫЛКИ/);
+});
+
+// --- Повторная замена ---
+
+const chain = '- **GS-A1.** Лимит 100. [заменён GS-A2]\n- **GS-A2.** Лимит 200. [заменён GS-A3]\n- **GS-A3.** Лимит 300.';
+
+test('повторная замена проходит без правки старой ссылки', () => {
+  const root = project({ 'spec/a.md': doc('GS', chain), 'tests/a.test.js': mentions('GS-A3') });
+  const { status, out } = run(root, '--list');
+  assert.equal(status, 0);
+  assert.match(out, /GS-A1.*→ GS-A2/);
+  assert.match(out, /GS-A2.*→ GS-A3/);
+});
+
+test('ссылка в тестах на первое звено цепочки преемнику не засчитывается', () => {
+  const root = project({ 'spec/a.md': doc('GS', chain), 'tests/a.test.js': mentions('GS-A1') });
+  const { status, err } = run(root);
+  assert.equal(status, 1);
+  assert.match(err, /GS-A1: отменён или заменён/);
+  assert.match(err, /GS-A3: нет ссылки в тестах/);
+});
+
+test('замена, преемник которой позже отменён, проходит', () => {
+  const root = project({
+    'spec/a.md': doc('GS', '- **GS-A1.** Лимит 100. [заменён GS-A2]\n- **GS-A2.** Лимит 200. [отменён]'),
+  });
+  assert.equal(run(root).status, 0);
+});
+
+test('цикл замен — одна ошибка с перечнем звеньев', () => {
+  const root = project({
+    'spec/a.md': doc('GS', '- **GS-A0.** Вход. [заменён GS-A2]\n- **GS-A1.** Первый. [заменён GS-A2]\n- **GS-A2.** Второй. [заменён GS-A1]'),
+  });
+  const { status, err } = run(root);
+  assert.equal(status, 1);
+  assert.equal(err.match(/цикл замен/g).length, 1);
+  assert.match(err, /цикл замен: GS-A1 → GS-A2 → GS-A1/);
+});
+
+test('замена критерия самим собой — ошибка', () => {
+  const root = project({ 'spec/a.md': doc('GS', '- **GS-A1.** Лимит 100. [заменён GS-A1]') });
+  const { status, err } = run(root);
+  assert.equal(status, 1);
+  assert.match(err, /цикл замен: GS-A1 → GS-A1/);
+});
